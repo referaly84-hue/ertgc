@@ -11087,6 +11087,96 @@ function seed() {
   d.derbies = buildDerbyList(T);
   return d;
 }
+function emptyDb() {
+  return {
+    _wipedEmpty: true,
+    settings: {
+      season: "2026/27",
+      secPerMin: 4,
+      breakSec: 20,
+      chunks: 2,
+      auto: true,
+      aiLeadSec: 240,
+      maxAiCalls: 12,
+      techDefeat: true,
+      techDefeatComps: [],
+      squadMax: 28,
+      campsTabEnabled: false,
+      grounding: false,
+      tgToken: "",
+      tgChat: "",
+      siteUrl: "",
+      systemPrompt: "",
+      aiPromptNote: "",
+      aiPromptNoteScope: "all",
+      keys: {},
+      models: {},
+      adminCode: process.env.ADMIN_CODE || HARDCODED.adminCode || "ADM99",
+      transferWindow: {
+        isOpen: true,
+        closedAtRound: null,
+        closedAtSeason: null,
+        graceRounds: 2,
+        windowSeq: 1,
+        windowId: "2026/27_w1"
+      },
+      squadSubmissions: {},
+      tgDailyScheduleSentDate: "",
+      tgRoundAwardsSent: {}
+    },
+    comps: [],
+    teams: [],
+    players: [],
+    squads: {},
+    lineups: {},
+    tactics: {},
+    tacticsHistory: {},
+    fixtures: [],
+    derbies: [],
+    transfers: [],
+    transferRequests: [],
+    sessions: {},
+    llmlog: [],
+    aiHistory: [],
+    cup: null,
+    budgetHistory: [],
+    clubNotifications: [],
+    clubWatchlist: [],
+    clubCoachWatchlist: [],
+    awayLogistics: {},
+    matchBonuses: {},
+    clubFines: [],
+    clubFairPlayAdjustments: [],
+    clubFinesProcessed: {},
+    playerMorale: {},
+    playerTalks: {},
+    clubActivity: {},
+    stadiumMatchPlans: {},
+    clubFanRatings: {},
+    clubSeasonTickets: {},
+    communityActivities: [],
+    communityPromises: [],
+    communityPendingVisits: [],
+    telegramAdminMessages: [],
+    stadiums: [],
+    staff: [],
+    staffOffers: [],
+    coachRequests: [],
+    staffRoles: [],
+    coaches: {},
+    referees: [],
+    assistants: [],
+    internationalBreaks: [],
+    cityClimates: {},
+    dailyWeather: {},
+    foreignOffers: [],
+    foreignScoutDecisions: [],
+    scoutWatchlist: [],
+    tournaments: [],
+    trainingCamps: [],
+    friendlyRequests: []
+  };
+}
 var DEFAULT_REFEREES = [
   {
     id: "ref_abrosimov",
@@ -13175,10 +13265,16 @@ function load() {
       db = PG_STATE;
       PG_STATE = null;
     } else if (pgActive) db = seed();
-    else db = JSON.parse(fs3.readFileSync(DB_FILE, "utf8"));
+    else if (!fs3.existsSync(DB_FILE)) {
+      db = emptyDb();
+      return;
+    } else {
+      db = JSON.parse(fs3.readFileSync(DB_FILE, "utf8"));
+    }
   } catch {
     db = seed();
   }
+  if (db?._wipedEmpty) return;
   const def = seed();
   for (const k of Object.keys(def.settings)) {
     if (db.settings[k] === void 0) db.settings[k] = def.settings[k];
@@ -13540,6 +13636,7 @@ function saveNow(immediatePg = false) {
     saveT = null;
   }
   try {
+    if (!pgActive && db?._wipedEmpty) return;
     if (db && Array.isArray(db.fixtures)) {
       for (const f of db.fixtures) {
         if (!f.weather || !isValidRichWeather(f.weatherDetails)) assignFixtureWeather(f);
@@ -14162,7 +14259,7 @@ function findLinkedNationalMatchByFixture(f: any): { tt: "main" | "u21"; nt: any
   return null;
 }
 function syncNationalTeamFixtures() {
-  if (!db) return false;
+  if (!db || db._wipedEmpty || !Array.isArray(db.teams) || !db.teams.length) return false;
   let ch = ensurePresetForeignNationalTeams();
   const activeNtIds = new Set<string>();
   const curSeason = S();
@@ -14263,7 +14360,7 @@ function syncNationalTeamFixtures() {
   return ch;
 }
 function ensureApprovedFriendlyFixtures() {
-  if (!db || !Array.isArray(db.friendlyRequests)) return false;
+  if (!db || db._wipedEmpty || !Array.isArray(db.friendlyRequests)) return false;
   let ch = false;
   for (const r of db.friendlyRequests) {
     if (!r) continue;
@@ -14931,6 +15028,7 @@ function endOfficialSeasonBreak(opts: any = {}) {
 }
 function maybeAutoStartSeasonBreak() {
   try {
+    if (!db || db._wipedEmpty || !Array.isArray(db.teams) || !db.teams.length) return;
     const sb = ensureSeasonBreakSettings();
     if (sb.autoStart === false) return;
     const state = getSeasonBreakState();
@@ -26989,6 +27087,7 @@ function buildTodayMatchesTgMessage(dateStr: string) {
   return { count: list.length, text: lines.join("\n").trim() };
 }
 function checkMidnightScheduleTick() {
+  if (!db || db._wipedEmpty || !Array.isArray(db.teams) || !db.teams.length) return;
   if (channelsCtrl) {
     void channelsCtrl.runDailyMidnightTick();
     return;
@@ -38336,6 +38435,31 @@ app.post("/api/admin/database/reconnect", admin, async (req, res) => {
   const r = await initOrReloadDatabaseStorage({ preserveToken: req.tok, preserveSession: req.sess });
   res.json({ ok: 1, ...r });
 });
+app.post("/api/admin/database/wipe", admin, async (req, res) => {
+  if (saveT) {
+    clearTimeout(saveT);
+    saveT = null;
+  }
+  for (const tid of Object.keys(timers || {})) {
+    try { clearTimeout(timers[tid]); } catch {}
+    delete timers[tid];
+  }
+  if (typeof mcache !== "undefined" && mcache) mcache.clear();
+  if (typeof matchMissingCache !== "undefined" && matchMissingCache) matchMissingCache.clear();
+  if (typeof matchFetchInflight !== "undefined" && matchFetchInflight) matchFetchInflight.clear();
+  try {
+    for (const f of fs3.readdirSync(MDIR)) {
+      if (f.endsWith(".json")) {
+        try { fs3.unlinkSync(path3.join(MDIR, f)); } catch {}
+      }
+    }
+  } catch {}
+  try { if (fs3.existsSync(DB_FILE)) fs3.unlinkSync(DB_FILE); } catch {}
+  try { if (fs3.existsSync(DB_FILE + ".tmp")) fs3.unlinkSync(DB_FILE + ".tmp"); } catch {}
+  db = emptyDb();
+  if (typeof invalidateAgg === "function") invalidateAgg();
+  res.json({ ok: 1, wiped: true });
+});
 app.post("/api/admin/telegram/test", admin, async (req, res) => {
   const token = typeof req.body?.tgToken === "string" && !req.body.tgToken.includes("\u2022") && req.body.tgToken.trim() ? req.body.tgToken.trim() : tgToken();
   const rawChat = typeof req.body?.tgChat === "string" && req.body.tgChat.trim() ? req.body.tgChat.trim() : tgChat();
@@ -47309,6 +47433,7 @@ function syncRplFridaySchedules() {
   }
   if (changed) save();
 }
+if (!db?._wipedEmpty) {
 if (ensureAdsgramBlocksSyncedToCode(db)) saveNow();
 if (ensureDualTimes()) save();
 if (!db.settings.clubFriendliesPurgedV1) {
@@ -47333,6 +47458,7 @@ if (!db.settings.nationalFriendliesAndSquadsClearedV1) {
   saveNow();
   console.log(`[national] Очищены товарищеские матчи и составы сборных (клубных удалено: ${purged})`);
 }
+}
 function clearStaleFixtureAiErrors(): number {
   let cleared = 0;
   for (const f of db.fixtures || []) {
@@ -47346,13 +47472,13 @@ function clearStaleFixtureAiErrors(): number {
   }
   return cleared;
 }
-if (!db.settings.clearStale429ErrorsV1) {
+if (!db?._wipedEmpty && !db.settings.clearStale429ErrorsV1) {
   const clearedErrs = clearStaleFixtureAiErrors();
   db.settings.clearStale429ErrorsV1 = true;
   if (clearedErrs > 0) console.log(`[ai] Очищены старые ошибки квоты 429 у матчей: ${clearedErrs}`);
   saveNow();
 }
-{
+if (!db?._wipedEmpty) {
   // Clean raw JSON error messages from earlier failed fixtures & auto-recover if the active Gemini key changed
   let normChanged = false;
   for (const f of db.fixtures || []) {
@@ -47397,7 +47523,7 @@ if (!db.settings.clearStale429ErrorsV1) {
   }
   if (normChanged) saveNow();
 }
-{
+if (!db?._wipedEmpty) {
   const exp = expireFriendlies();
   const age2 = syncPlayerAges();
   const ntSync = syncNationalTeamFixtures();
