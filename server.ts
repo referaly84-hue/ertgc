@@ -5687,8 +5687,8 @@ async function runState() {
     const r = await syncState(getDb());
     if (r.upserts || r.deletes) {
     }
-  } catch (e) {
-    console.error("PostgreSQL: \u0437\u0430\u043F\u0438\u0441\u044C \u0431\u0430\u0437\u044B \u043D\u0435 \u0443\u0434\u0430\u043B\u0430\u0441\u044C, \u043F\u043E\u0432\u0442\u043E\u0440\u044E:", e.message);
+  } catch (e: any) {
+    console.error("PostgreSQL: запись базы не удалась, повторю:", e?.message || e);
     stateDirty = true;
   }
   if (stateDirty) {
@@ -5696,18 +5696,19 @@ async function runState() {
     schedule(5e3);
   }
 }
+function enqueueRunState(): Promise<void> {
+  const prev = stateRunning || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => runState());
+  stateRunning = next.finally(() => {
+    if (stateRunning === next) stateRunning = null;
+  });
+  return stateRunning;
+}
 function schedule(ms) {
   if (stateTimer) return;
   stateTimer = setTimeout(() => {
     stateTimer = null;
-    const go = async () => {
-      stateRunning = runState().finally(() => {
-        stateRunning = null;
-      });
-      await stateRunning;
-    };
-    if (stateRunning) stateRunning.then(go);
-    else go();
+    void enqueueRunState();
   }, ms);
 }
 function pgQueueState(get, immediate = false) {
@@ -5718,15 +5719,7 @@ function pgQueueState(get, immediate = false) {
       clearTimeout(stateTimer);
       stateTimer = null;
     }
-    const go = async () => {
-      stateRunning = runState().finally(() => {
-        stateRunning = null;
-      });
-      await stateRunning;
-    };
-    if (stateRunning) stateRunning.then(go);
-    else go();
-    return;
+    return enqueueRunState();
   }
   schedule(STATE_DELAY_MS);
 }
@@ -5769,6 +5762,22 @@ function pgMarkFixtureSynced(id, fObj) {
     const json = jstr(fObj);
     prev.set(id, { pos, json, h: md5(pos + "|" + json) });
   } catch {
+  }
+}
+async function pgWriteFixtureNow(id: string, fObj: any, posIdx?: number) {
+  if (!pgActive || !id || !fObj) return;
+  try {
+    const prev = lastSynced.get("fixtures");
+    const oldEntry = prev?.get(id);
+    const pos = oldEntry ? oldEntry.pos : (Number.isFinite(Number(posIdx)) ? Number(posIdx) : 0);
+    await q(
+      `INSERT INTO fixtures (id, pos, data) VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (id) DO UPDATE SET pos = EXCLUDED.pos, data = EXCLUDED.data`,
+      [id, pos, jstr(fObj)]
+    );
+    pgMarkFixtureSynced(id, fObj);
+  } catch (e: any) {
+    console.error("PostgreSQL: немедленная запись fixture", id, e?.message || e);
   }
 }
 async function pgTryClaimFixture(id, instanceId, opts: { allowStatuses?: string[]; staleMs?: number } = {}) {
@@ -25121,19 +25130,21 @@ function pushLive(id, obj) {
   }
 }
 var finishingMatches = new Set<string>();
-async function finish(id) {
+async function finish(id, opts: { recovery?: boolean } = {}) {
   if (finishingMatches.has(id)) return;
   if (timers[id]) {
     clearTimeout(timers[id]);
     delete timers[id];
   }
-  const f = fx(id), m = getMatch(id);
+  const f = fx(id);
+  const m = getMatch(id) || (pgActive ? await ensureMatch(id) : null);
   if (!f || !m || f.status === "done") return;
+  const isRecovery = !!opts?.recovery;
   finishingMatches.add(id);
   try {
   const finishMf = resolveMatchFormat(f);
   const finishHtThr = finishMf.breakMinutes.length ? finishMf.breakMinutes[0] + 1 : Infinity;
-  if (!m.light && Array.isArray(m.events) && (f.pos || 0) < m.events.length) {
+  if (!isRecovery && !m.light && Array.isArray(m.events) && (f.pos || 0) < m.events.length) {
     for (let idx = f.pos || 0; idx < m.events.length; idx++) {
       const ev = m.events[idx];
       tgEvent(f, ev);
@@ -25158,49 +25169,59 @@ async function finish(id) {
   }
   f.hold = null;
   f._genToken = null;
-  f.st = computeStats(m.events, m.ctx, { final: true });
-  if (m.light) applyLightStats(f.st, m.lightStats, m.ctx);
-  applyMatchEnergyToStats(f.st, m, f);
-  m.stats = f.st;
+  f.err = "";
+  f.genProgress = null;
+  if (isRecovery && m.stats && m.stats.teams) {
+    f.st = m.stats;
+  } else {
+    f.st = computeStats(m.events, m.ctx, { final: true });
+    if (m.light) applyLightStats(f.st, m.lightStats, m.ctx);
+    applyMatchEnergyToStats(f.st, m, f);
+    m.stats = f.st;
+  }
   const hadPenBefore = !!f.pen;
   const tbFinish = resolveMatchTieBreakerRule(f);
-  if (!f.pen && ((f.hg === f.ag && tbFinish.hasShootout) || tbFinish.alwaysShootout)) {
+  if (!isRecovery && !f.pen && ((f.hg === f.ag && tbFinish.hasShootout) || tbFinish.alwaysShootout)) {
     f.pen = shootout(f, m, { kicksPerSide: tbFinish.shootoutKicks });
   }
-  checkPlayoffShootout(f, m);
-  if (!hadPenBefore && f.pen?.kicks?.length) {
+  if (!isRecovery) checkPlayoffShootout(f, m);
+  if (!isRecovery && !hadPenBefore && f.pen?.kicks?.length) {
     appendShootoutEventsToMatch(f, m, true);
   }
   const HName = sideDisplayName(f, "home"), AName = sideDisplayName(f, "away");
   const cH = getCoachForTeam(f.home), cA = getCoachForTeam(f.away);
-  const aiRatingRes = await computeMatchRatingsWithAI(m, f, HName, AName);
-  m.ratings = aiRatingRes.ratings;
-  m.ratingsSource = aiRatingRes.source;
-  if (aiRatingRes.aiMotmId) m.aiMotmId = aiRatingRes.aiMotmId;
-  const existingIvMotmSamePlayer = m.interviews?.motm?.qa?.length && (!aiRatingRes.aiMotmId || String(m.interviews.motm.playerId) === String(aiRatingRes.aiMotmId));
-  if (existingIvMotmSamePlayer) {
-    m.aiMotmInterview = {
-      headline: m.interviews.motm.headline,
-      quote: m.interviews.motm.quote,
-      qa: m.interviews.motm.qa,
-      tacticsComment: "",
-      mood: m.interviews.motm.mood || "blunt"
-    };
-  } else if (aiRatingRes.aiMotmInterview) {
-    m.aiMotmInterview = aiRatingRes.aiMotmInterview;
-  } else if (!m.aiMotmInterview && m.interviews?.motm?.quote) {
-    m.aiMotmInterview = {
-      headline: m.interviews.motm.headline,
-      quote: m.interviews.motm.quote,
-      qa: Array.isArray(m.interviews.motm.qa) ? m.interviews.motm.qa : [],
-      tacticsComment: "",
-      mood: m.interviews.motm.mood || "blunt"
-    };
+  if (!(isRecovery && Array.isArray(m.ratings) && m.ratings.length > 0)) {
+    const aiRatingRes = await computeMatchRatingsWithAI(m, f, HName, AName);
+    m.ratings = aiRatingRes.ratings;
+    m.ratingsSource = aiRatingRes.source;
+    if (aiRatingRes.aiMotmId) m.aiMotmId = aiRatingRes.aiMotmId;
+    const existingIvMotmSamePlayer = m.interviews?.motm?.qa?.length && (!aiRatingRes.aiMotmId || String(m.interviews.motm.playerId) === String(aiRatingRes.aiMotmId));
+    if (existingIvMotmSamePlayer) {
+      m.aiMotmInterview = {
+        headline: m.interviews.motm.headline,
+        quote: m.interviews.motm.quote,
+        qa: m.interviews.motm.qa,
+        tacticsComment: "",
+        mood: m.interviews.motm.mood || "blunt"
+      };
+    } else if (aiRatingRes.aiMotmInterview) {
+      m.aiMotmInterview = aiRatingRes.aiMotmInterview;
+    } else if (!m.aiMotmInterview && m.interviews?.motm?.quote) {
+      m.aiMotmInterview = {
+        headline: m.interviews.motm.headline,
+        quote: m.interviews.motm.quote,
+        qa: Array.isArray(m.interviews.motm.qa) ? m.interviews.motm.qa : [],
+        tacticsComment: "",
+        mood: m.interviews.motm.mood || "blunt"
+      };
+    }
   }
-  m.motm = getMatchMotm(m, f, HName, AName, cH, cA);
+  if (!(isRecovery && m.motm)) {
+    m.motm = getMatchMotm(m, f, HName, AName, cH, cA);
+  }
   if (m.motm) f.motm = { pid: m.motm.pid, name: m.motm.name, pos: m.motm.pos, teamId: m.motm.teamId, teamName: m.motm.teamName, rating: m.motm.rating };
   if (!m.interviews) {
-    if (hasLLM()) {
+    if (!isRecovery && hasLLM()) {
       try {
         m.interviews = await generateMatchInterviewsWithAI({
           fixture: f,
@@ -25227,7 +25248,7 @@ async function finish(id) {
         finalScore: [Number(f.hg ?? 0), Number(f.ag ?? 0)]
       });
     }
-  } else if (m.motm) {
+  } else if (m.motm && !isRecovery) {
     m.interviews.motm = {
       playerId: m.motm.pid,
       playerName: m.motm.name,
@@ -25243,7 +25264,7 @@ async function finish(id) {
       mood: m.motm.interview?.mood || m.motm.mood || "blunt"
     };
   }
-  void putMatchNow(id, m);
+  if (!isRecovery) await putMatchNow(id, m);
   f.status = "done";
   if (Array.isArray(m.events) && m.events.length > 0) {
     let htH = 0, htA = 0;
@@ -25261,14 +25282,23 @@ async function finish(id) {
     const lateGoalCut = Math.round((finishMf.totalMinutes || 90) * 0.83);
     f.lateGoal75 = m.events.some((ev: any) => (ev.type === "goal" || ev.type === "own_goal") && Number(ev.min || 0) >= lateGoalCut);
   }
-  settlePredictionsForFixture(getAdsCtx(), f);
-  updateRefereeStats(f, m.events, m);
-  processMatchFinesAndFairPlay(getFinesCtx(), f, m);
-  settleMatchBonuses(getBonusesCtx(), f, m);
-  const settledStadium = settleMatchdayStadium(getStadiumActCtx(), f, m);
-  updateMoraleAfterMatch(getMoraleCtx(), f, m);
-  if (f.comp === "cup") advanceCup();
-  if (String(f.comp || "").startsWith("tournament_")) advanceSeasonalTournament(getCampsCtx(), f.comp);
+  let settledStadium: any = null;
+  const runSafe = (label: string, fn: () => any) => {
+    try {
+      return fn();
+    } catch (err: any) {
+      console.error(`finish(${id}) ${label}:`, err?.message || err);
+      return null;
+    }
+  };
+  runSafe("predictions", () => settlePredictionsForFixture(getAdsCtx(), f));
+  runSafe("refereeStats", () => updateRefereeStats(f, m.events, m));
+  runSafe("finesAndFairPlay", () => processMatchFinesAndFairPlay(getFinesCtx(), f, m));
+  runSafe("matchBonuses", () => settleMatchBonuses(getBonusesCtx(), f, m));
+  settledStadium = runSafe("stadium", () => settleMatchdayStadium(getStadiumActCtx(), f, m));
+  runSafe("morale", () => updateMoraleAfterMatch(getMoraleCtx(), f, m));
+  if (f.comp === "cup") runSafe("advanceCup", () => advanceCup());
+  if (String(f.comp || "").startsWith("tournament_")) runSafe("advanceTournament", () => advanceSeasonalTournament(getCampsCtx(), f.comp));
   const isFriendlyMatch = f.comp === FRIENDLY_COMP;
   const isNationalMatch = f.comp === "national" || f.comp === "national_u21";
   const skipClubDisc = isFriendlyMatch || isNationalMatch;
@@ -25299,7 +25329,7 @@ async function finish(id) {
       }
     };
     for (const s of ["home", "away"]) {
-      for (const pid of Object.keys(m.ctx.names)) {
+      for (const pid of Object.keys(m.ctx?.names || {})) {
         if (m.ctx.pidSide[pid] !== s) continue;
         const p = player(pid);
         if (p && !m.ctx.lineup[s].starters.includes(pid) && !m.ctx.lineup[s].bench.includes(pid)) {
@@ -25325,7 +25355,7 @@ async function finish(id) {
       }
     }
   }
-  for (const e of m.events) {
+  for (const e of m.events || []) {
     if (e.person && (e.type === "yellow" || e.type === "red")) {
       if (skipClubDisc || !matchComp) continue;
       const tid = f[e.team];
@@ -25336,11 +25366,11 @@ async function finish(id) {
         dc.yc = (dc.yc || 0) + 1;
         if (dc.yc % 4 === 0) {
           dc.banLeft = Math.max(dc.banLeft || 0, 1);
-          dc.reason = "\u043F\u0435\u0440\u0435\u0431\u043E\u0440 \u0436\u0451\u043B\u0442\u044B\u0445 \u043A\u0430\u0440\u0442\u043E\u0447\u0435\u043A";
+          dc.reason = "перебор жёлтых карточек";
         }
       } else {
         dc.banLeft = Math.max(dc.banLeft || 0, e.ban_matches || 1);
-        dc.reason = String(e.text || "\u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435").slice(0, 100);
+        dc.reason = String(e.text || "удаление").slice(0, 100);
       }
       continue;
     }
@@ -25355,20 +25385,20 @@ async function finish(id) {
       if (e.ban_days) {
         p.banUntil = addDays(f.date, e.ban_days);
         p.banLabel = daysLabel(e.ban_days);
-        p.banReason = "\u043F\u0440\u044F\u043C\u0430\u044F \u043A\u0440\u0430\u0441\u043D\u0430\u044F \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0430";
+        p.banReason = "прямая красная карточка";
       } else if (e.ban_all) {
         p.banLeft = Math.max(p.banLeft || 0, e.ban_matches || 1);
-        p.banReason = "\u043F\u0440\u044F\u043C\u0430\u044F \u043A\u0440\u0430\u0441\u043D\u0430\u044F \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0430 (\u0432\u0441\u0435 \u0442\u0443\u0440\u043D\u0438\u0440\u044B)";
-        p.banLabel = `${p.banLeft} ${ruPlural(p.banLeft, "\u043C\u0430\u0442\u0447", "\u043C\u0430\u0442\u0447\u0430", "\u043C\u0430\u0442\u0447\u0435\u0439")}`;
+        p.banReason = "прямая красная карточка (все турниры)";
+        p.banLabel = `${p.banLeft} ${ruPlural(p.banLeft, "матч", "матча", "матчей")}`;
       } else {
         p.banByComp ||= {};
         const cur = p.banByComp[matchComp] || { left: 0, reason: "", label: "" };
         const bm = e.ban_matches || 1;
         cur.left = Math.max(cur.left || 0, bm);
-        cur.reason = /\u0432\u0442\u043E\u0440\u0430\u044F\s+\u0436[\u0435\u0451]\u043B\u0442\u0430\u044F|2-\u044F\s+\u0436[\u0435\u0451]\u043B\u0442\u0430\u044F|\u0434\u0432\u0435\s+\u0436[\u0435\u0451]\u043B\u0442\u044B\u0435/i.test(String(e.text || ""))
-          ? "\u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435 (\u0434\u0432\u0435 \u0436\u0451\u043B\u0442\u044B\u0435 \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0438)"
-          : "\u043F\u0440\u044F\u043C\u0430\u044F \u043A\u0440\u0430\u0441\u043D\u0430\u044F \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0430";
-        cur.label = `${cur.left} ${ruPlural(cur.left, "\u043C\u0430\u0442\u0447", "\u043C\u0430\u0442\u0447\u0430", "\u043C\u0430\u0442\u0447\u0435\u0439")}`;
+        cur.reason = /вторая\s+ж[её]лтая|2-я\s+ж[её]лтая|две\s+ж[её]лтые/i.test(String(e.text || ""))
+          ? "удаление (две жёлтые карточки)"
+          : "прямая красная карточка";
+        cur.label = `${cur.left} ${ruPlural(cur.left, "матч", "матча", "матчей")}`;
         p.banByComp[matchComp] = cur;
       }
     }
@@ -25379,17 +25409,24 @@ async function finish(id) {
         p.banByComp ||= {};
         const cur = p.banByComp[matchComp] || { left: 0, reason: "", label: "" };
         cur.left = Math.max(cur.left || 0, 1);
-        if (!cur.reason) cur.reason = "\u043F\u0435\u0440\u0435\u0431\u043E\u0440 \u0436\u0451\u043B\u0442\u044B\u0445 \u043A\u0430\u0440\u0442\u043E\u0447\u0435\u043A";
-        cur.label = `${cur.left} ${ruPlural(cur.left, "\u043C\u0430\u0442\u0447", "\u043C\u0430\u0442\u0447\u0430", "\u043C\u0430\u0442\u0447\u0435\u0439")}`;
+        if (!cur.reason) cur.reason = "перебор жёлтых карточек";
+        cur.label = `${cur.left} ${ruPlural(cur.left, "матч", "матча", "матчей")}`;
         p.banByComp[matchComp] = cur;
       }
     }
   }
-  pruneUnavailableFromSavedLineups();
+  if (!isRecovery) runSafe("pruneLineups", () => pruneUnavailableFromSavedLineups());
   invalidateAgg();
-  advanceCup();
-  saveNow(true);
-  if (!skipClubDisc) checkForeignInterestAfterMatch(db, m, f).then((newOffers) => {
+  runSafe("advanceCup2", () => advanceCup());
+  if (pgActive) {
+    const fxPos = (db.fixtures || []).indexOf(f);
+    await pgWriteFixtureNow(id, f, fxPos >= 0 ? fxPos : 0);
+  }
+  if (!isRecovery) {
+    saveNow(true);
+    if (pgActive) await pgFlush(() => db);
+  }
+  if (!isRecovery && !skipClubDisc) checkForeignInterestAfterMatch(db, m, f).then((newOffers) => {
     save();
     if (newOffers && newOffers.length > 0) {
       for (const o of newOffers) {
@@ -25400,7 +25437,7 @@ async function finish(id) {
     }
   }).catch((err) => console.error("Ошибка проверки скаутов:", err));
   const st = f.st;
-  if (!hadPenBefore && f.pen?.kicks?.length) {
+  if (!isRecovery && !hadPenBefore && f.pen?.kicks?.length) {
     tgShootout(f);
   }
   let lightHighlights = "";
@@ -25417,15 +25454,17 @@ async function finish(id) {
   const attLine = attRec && (attRec.total || attRec.totalAttendance)
     ? `\n👥 <b>Посещаемость:</b> ${Number(attRec.total ?? attRec.totalAttendance).toLocaleString("ru-RU")} / ${Number(attRec.capacity || 0).toLocaleString("ru-RU")} зрит. (${attRec.pct ?? attRec.fillPct ?? 0}%) · 🚌 <b>Гостевых болельщиков:</b> ${Number(attRec.awayFans || 0).toLocaleString("ru-RU")}${attRec.showHighlights ? `\n🎭 <b>Шоу на стадионе:</b> ${esc(attRec.showHighlights)}` : ""}`
     : "";
-  tgMatchBroadcast(f, f?.comp || "rpl", `${closedEndLine}${motEndLine}🏁 <b>Итог: ${esc(HName)} ${f.hg}:${f.ag} ${esc(AName)}</b>${f.pen ? ` (пен. ${f.pen.hg}:${f.pen.ag})` : ""}
+  if (!isRecovery) {
+    tgMatchBroadcast(f, f?.comp || "rpl", `${closedEndLine}${motEndLine}🏁 <b>Итог: ${esc(HName)} ${f.hg}:${f.ag} ${esc(AName)}</b>${f.pen ? ` (пен. ${f.pen.hg}:${f.pen.ag})` : ""}
 Владение ${st.poss[0]}–${st.poss[1]}, удары ${st.teams.home.sh}–${st.teams.away.sh}, xG ${st.teams.home.xg}–${st.teams.away.xg}${attLine}${lightHighlights}${db.settings.siteUrl ? `
 ${esc(db.settings.siteUrl)}/#/match/${id}` : ""}`, { ruleKey: "liveMatchEvents", kind: "match_final" });
-  if (tgSendMatchInterviews(f, m, "postMatch")) {
-    save();
+    if (tgSendMatchInterviews(f, m, "postMatch")) {
+      save();
+    }
+    pushLive(id, { type: "end" });
+    delete timers[id];
+    void maybeSendRoundAwardsToTg(f);
   }
-  pushLive(id, { type: "end" });
-  delete timers[id];
-  void maybeSendRoundAwardsToTg(f);
   maybeAutoStartSeasonBreak();
   } finally {
     finishingMatches.delete(id);
@@ -47540,7 +47579,63 @@ setInterval(() => {
     console.error("daily sync:", err?.message);
   }
 }, 36e5).unref?.();
+async function reconcileDesyncedCompletedMatches() {
+  if (!db?.fixtures?.length) return 0;
+  try {
+    const candidateIds: string[] = [];
+    if (pgActive) {
+      const r = await q(`
+        SELECT f.id
+        FROM fixtures f
+        JOIN matches m ON m.id = f.id
+        WHERE COALESCE(f.data->>'status', '') <> 'done'
+          AND m.data->'stats' IS NOT NULL
+          AND m.data->'ratings' IS NOT NULL
+          AND m.data->'motm' IS NOT NULL
+        ORDER BY (f.data->>'date') ASC NULLS LAST, f.pos ASC
+      `);
+      for (const row of r.rows) {
+        if (row?.id) candidateIds.push(String(row.id));
+      }
+      if (candidateIds.length) {
+        const loaded = await pgLoadMatchesByIds(candidateIds);
+        for (const [mid, mObj] of loaded) setMatchCache(mid, mObj);
+      }
+    } else {
+      for (const f of db.fixtures) {
+        if (!f || f.status === "done") continue;
+        const mObj = getMatch(f.id);
+        if (mObj?.stats && mObj?.ratings && mObj?.motm) candidateIds.push(f.id);
+      }
+    }
+    if (!candidateIds.length) return 0;
+    let recovered = 0;
+    for (const fid of candidateIds) {
+      const f = fx(fid);
+      if (!f || f.status === "done") continue;
+      if (f.status === "live" && isOwnedByOtherInstance(f)) continue;
+      await finish(fid, { recovery: true });
+      if (fx(fid)?.status === "done") recovered++;
+    }
+    if (recovered > 0) {
+      try {
+        pruneUnavailableFromSavedLineups();
+      } catch (prErr: any) {
+        console.error("reconcile pruneLineups:", prErr?.message || prErr);
+      }
+      invalidateAgg();
+      saveNow(true);
+      if (pgActive) await pgFlush(() => db);
+      console.log(`Восстановлено ${recovered} сыгранных матчей, не попавших в fixtures.`);
+    }
+    return recovered;
+  } catch (e: any) {
+    console.error("reconcileDesyncedCompletedMatches:", e?.message || e);
+    return 0;
+  }
+}
 invalidateAgg();
+await reconcileDesyncedCompletedMatches();
 resumeLive();
 function runAutoStartTick() {
   if (!db?.settings?.auto) return;
