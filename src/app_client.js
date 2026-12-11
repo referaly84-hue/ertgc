@@ -4377,72 +4377,7 @@ async function pgHome(app) {
       : `Таблица · ${compName(resolvedTableComp)}`;
   const tableLogoUrl = compLogo(resolvedTableComp) || '/logos/leagues/rpl.svg';
 
-  const sb = S.st?.seasonBreak || null;
-  const tw = S.st?.transferWindow || null;
-  let seasonBreakHeroHtml = '';
-  if (sb?.active) {
-    const isWinter = sb.type === 'winter';
-    const icon = isWinter ? '❄️' : '☀️';
-    seasonBreakHeroHtml = `
-      <div class="sb-ceremony ${isWinter ? 'winter' : 'summer'}">
-        <div class="sb-ceremony-head">
-          <div>
-            <div class="sb-ceremony-eyebrow">${icon} Официально в игре · Сезон ${e(sb.season || S.st?.season || '2026/27')}</div>
-            <h2 class="sb-ceremony-title">${e(sb.title || (isWinter ? 'Официальная зимняя пауза в РПЛ' : 'Официальная летняя пауза и межсезонье'))}</h2>
-            <p class="sb-ceremony-sub">${e(sb.subtitle || '')}</p>
-          </div>
-          ${S.me?.role === 'admin' ? `<button type="button" class="btn alt sm" id="btn_home_end_break" style="background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.35)">⚙️ Завершить паузу</button>` : ''}
-        </div>
-        <div class="sb-ceremony-meta">
-          <div class="sb-ceremony-pill">📅 Пауза: ${fmtD(sb.startDate)} — ${fmtD(sb.endDate)}${sb.durationDays ? ` (${sb.durationDays} дн.)` : ''}</div>
-          <div class="sb-ceremony-pill">🎮 Игровая дата: ${fmtD(S.st?.gameDate || sb.currentGameDate)}</div>
-          ${sb.nextOfficialDate ? `<div class="sb-ceremony-pill">⚽ Возобновление: ${fmtD(sb.nextOfficialDate)}${sb.nextOfficialLabel ? ` (${e(sb.nextOfficialLabel)})` : ''}</div>` : ''}
-        </div>
-        <div class="sb-ceremony-grid">
-          <a href="#/tournaments" class="sb-ceremony-card">
-            <div class="sb-ceremony-card-title">🏕️ Сборы и турниры</div>
-            <div class="sb-ceremony-card-desc">Выбирайте базу на Земле, отправляйте команду на сборы и участвуйте в межсезонных кубках.</div>
-          </a>
-          <a href="#/transfers" class="sb-ceremony-card">
-            <div class="sb-ceremony-card-title">🔄 Трансферы · ${tw?.isOpen ? 'Окно открыто' : 'Статус окна'}</div>
-            <div class="sb-ceremony-card-desc">Подписывайте новичков, оформляйте аренды, обмены и обновляйте заявку на сезон.</div>
-          </a>
-          <a href="#/fixtures/${e(resolvedTableComp || 'rpl')}" class="sb-ceremony-card">
-            <div class="sb-ceremony-card-title">📅 Календарь и спарринги</div>
-            <div class="sb-ceremony-card-desc">Смотрите расписание паузы, даты товарищеских матчей и календарь возобновления сезона.</div>
-          </a>
-        </div>
-      </div>
-    `;
-  } else if (sb) {
-    const prog = sb.progress || { autumnDone: 0, autumnTotal: 0 };
-    const wCfg = sb.winterConfig || { enabled: true, afterRound: 18, durationDays: 76 };
-    const sCfg = sb.summerConfig || { enabled: true, afterRound: 30, durationDays: 38 };
-    seasonBreakHeroHtml = `
-      <div class="sb-strip">
-        <div class="sb-strip-items">
-          <span><b>Паузы сезона:</b></span>
-          ${wCfg.enabled !== false
-            ? `<span>❄️ Зима (после ${wCfg.afterRound}-го тура, ${wCfg.durationDays} дн.): <b>${fmtD(sb.winterWindow?.start)} — ${fmtD(sb.winterWindow?.end)}</b>${prog.autumnTotal ? ` <span class="muted">(${prog.autumnDone}/${prog.autumnTotal} игр)</span>` : ''}</span>`
-            : `<span class="muted">❄️ Зима отключена</span>`}
-          ${sCfg.enabled !== false
-            ? `<span>☀️ Лето (после ${sCfg.afterRound}-го тура, ${sCfg.durationDays} дн.): <b>${fmtD(sb.summerWindow?.start)} — ${fmtD(sb.summerWindow?.end)}</b></span>`
-            : `<span class="muted">☀️ Лето отключено</span>`}
-        </div>
-        <div class="row" style="gap:6px;flex-wrap:wrap">
-          <a href="#/fixtures/${e(resolvedTableComp || 'rpl')}" class="btn alt sm">📅 Календарь пауз</a>
-          ${S.me?.role === 'admin' ? `
-            <a href="#/admin" class="btn alt sm">⚙️ Настроить туры и дни</a>
-            <button type="button" class="btn sm" id="btn_home_start_winter" style="background:#0284c7;color:#fff">❄️ Начать зиму</button>
-            <button type="button" class="btn sm" id="btn_home_start_summer" style="background:#d97706;color:#fff">☀️ Начать лето</button>
-          ` : ''}
-        </div>
-      </div>
-    `;
-  }
-
   app.innerHTML = `<h1>Сезон ${e(S.st?.season || '2026/27')}</h1>
-  ${seasonBreakHeroHtml}
 
   ${live.length ? `<div class="panel"><h3><span class="live-dot"></span>Сейчас идут</h3>${live.map(f => fxRow(f, true)).join('')}</div>` : ''}
   <div class="grid g2">
@@ -4460,17 +4395,6 @@ async function pgHome(app) {
       <p class="small" style="margin-top:12px"><a href="#/table/${e(resolvedTableComp)}">Все турнирные таблицы с эмблемами лиг →</a></p>
     </div>
   </div>`;
-
-  const refreshHomeAfterBreak = async () => {
-    try { S.st = await api(getStateApiUrl()); drawChrome(); } catch {}
-    pgHome(app);
-  };
-  const hWinterBtn = $('#btn_home_start_winter');
-  const hSummerBtn = $('#btn_home_start_summer');
-  const hEndBtn = $('#btn_home_end_break');
-  if (hWinterBtn) hWinterBtn.onclick = () => openStartSeasonBreakModal('winter', sb, refreshHomeAfterBreak);
-  if (hSummerBtn) hSummerBtn.onclick = () => openStartSeasonBreakModal('summer', sb, refreshHomeAfterBreak);
-  if (hEndBtn) hEndBtn.onclick = () => openEndSeasonBreakModal(sb, refreshHomeAfterBreak);
 }
 
 function renderCompTabs(curComp, prefix = 'table') {
